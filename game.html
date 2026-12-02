@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DODGE DASH — a tiny browser game</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #0b1026; height: 100%; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { width: min(100vw, 177.78vh); height: min(100vh, 56.25vw);
+           image-rendering: auto; display: block; }
+</style>
+</head>
+<body>
+<canvas id="game" width="1920" height="1080"></canvas>
+<script>
+'use strict';
+// DODGE DASH — one file, one mechanic: jump the blocks.
+// Space / click / tap to jump. The whole game state is a pure function of
+// time (seeded RNG + a built-in auto-player), so ?t=<seconds> replays the
+// exact same run frame for frame. Press any key to take manual control;
+// in manual mode a crash ends the run (press R to restart).
+
+const W = 1920, H = 1080;
+const GROUND_Y = 900;          // y of the ground line
+const PLAYER_X = 240;          // player left edge
+const PLAYER = 76;             // player square size
+const GRAVITY = 2400;          // px / s^2
+const JUMP_V = -1250;          // px / s
+const BASE_SPEED = 430;        // obstacle speed px / s
+const DT = 1 / 60;
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Seed from ?t= (default 7): changing the seed changes the obstacle pattern.
+const params = new URLSearchParams(location.search);
+const SEED = parseInt(params.get('t') || '7', 10) || 7;
+
+function makeObstacles(rng) {
+  // Pre-generate the obstacle schedule: [spawnTime, width, height].
+  const list = [];
+  let t = 1.2;
+  while (t < 240) {
+    const w = 60 + Math.floor(rng() * 44);        // 60..103 px wide
+    const h = 70 + Math.floor(rng() * 86);        // 70..155 px tall
+    list.push({ t, w, h });
+    t += 1.25 + rng() * 0.6;                      // 1.25..1.85 s apart
+  }
+  return list;
+}
+
+// Simulate the run from t=0 to time T and return the full state.
+// Pure function: same T always gives the same state (auto-player jumps).
+function stateAt(T) {
+  const run = createRun();
+  while (run.t < T && !run.crashed) stepRun(run, Math.min(DT, T - run.t), true);
+  return snapshot(run);
+}
+
+function createRun() {
+  const rng = mulberry32(SEED);
+  return {
+    rng, schedule: makeObstacles(rng), spawnIdx: 0, live: [],
+    t: 0, y: GROUND_Y - PLAYER, vy: 0, onGround: true,
+    distance: 0, score: 0, crashed: false, jumps: 0
+  };
+}
+
+function stepRun(run, step, auto) {
+  const speed = BASE_SPEED + Math.min(300, run.distance * 0.045);
+  run.distance += speed * step;
+
+  while (run.spawnIdx < run.schedule.length && run.schedule[run.spawnIdx].t <= run.t) {
+    const s = run.schedule[run.spawnIdx++];
+    run.live.push({ x: W + 40, w: s.w, h: s.h, counted: false });
+  }
+  for (const o of run.live) o.x -= speed * step;
+  while (run.live.length && run.live[0].x + run.live[0].w < -80) run.live.shift();
+
+  let nearest = null;
+  for (const o of run.live) {
+    if (o.x + o.w > PLAYER_X - 10) { nearest = o; break; }
+  }
+  if (auto && run.onGround && nearest && nearest.x - (PLAYER_X + PLAYER) < 200) {
+    run.vy = JUMP_V; run.onGround = false; run.jumps++;
+  }
+
+  run.vy += GRAVITY * step;
+  run.y += run.vy * step;
+  if (run.y >= GROUND_Y - PLAYER) { run.y = GROUND_Y - PLAYER; run.vy = 0; run.onGround = true; }
+
+  for (const o of run.live) {
+    if (!o.counted && o.x + o.w < PLAYER_X) { o.counted = true; run.score++; }
+    if (o.x < PLAYER_X + PLAYER - 12 && o.x + o.w > PLAYER_X + 12 &&
+        run.y + PLAYER - 8 > GROUND_Y - o.h) { run.crashed = true; }
+  }
+  run.t += step;
+}
+
+function snapshot(run) {
+  return {
+    t: run.t, y: run.y, vy: run.vy, onGround: run.onGround,
+    distance: run.distance, score: run.score, crashed: run.crashed, jumps: run.jumps,
+    obstacles: run.live.map(o => ({ x: Math.round(o.x), w: o.w, h: o.h })),
+    speed: BASE_SPEED + Math.min(300, run.distance * 0.045)
+  };
+}
+
+function draw(ctx, s) {
+  // Sky: deep indigo to teal.
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#0b1026');
+  sky.addColorStop(0.55, '#14264d');
+  sky.addColorStop(1, '#0e3a4d');
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, W, H);
+
+  // Stars (fixed, from the same seed so they never twinkle away).
+  const srng = mulberry32(99);
+  ctx.fillStyle = '#ffffff';
+  for (let i = 0; i < 90; i++) {
+    const x = srng() * W, y = srng() * 520, r = 1 + srng() * 2.2;
+    ctx.globalAlpha = 0.25 + srng() * 0.6;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // Moon.
+  ctx.fillStyle = '#ffe9a8';
+  ctx.beginPath(); ctx.arc(1680, 170, 74, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#f5d67a';
+  ctx.beginPath(); ctx.arc(1652, 152, 14, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(1704, 190, 10, 0, Math.PI * 2); ctx.fill();
+
+  // Far mountains (two ridges, scrolling with distance).
+  ctx.fillStyle = '#16294f';
+  ctx.beginPath();
+  ctx.moveTo(0, GROUND_Y);
+  const off1 = (s.distance * 0.15) % 640;
+  for (let x = -640; x <= W + 640; x += 640) {
+    ctx.lineTo(x - off1 + 160, GROUND_Y - 260);
+    ctx.lineTo(x - off1 + 320, GROUND_Y - 120);
+    ctx.lineTo(x - off1 + 480, GROUND_Y - 230);
+    ctx.lineTo(x - off1 + 640, GROUND_Y);
+  }
+  ctx.closePath(); ctx.fill();
+
+  ctx.fillStyle = '#0f1e3d';
+  ctx.beginPath();
+  ctx.moveTo(0, GROUND_Y);
+  const off2 = (s.distance * 0.35) % 480;
+  for (let x = -480; x <= W + 480; x += 480) {
+    ctx.lineTo(x - off2 + 120, GROUND_Y - 150);
+    ctx.lineTo(x - off2 + 240, GROUND_Y - 60);
+    ctx.lineTo(x - off2 + 360, GROUND_Y - 130);
+    ctx.lineTo(x - off2 + 480, GROUND_Y);
+  }
+  ctx.closePath(); ctx.fill();
+
+  // Ground.
+  ctx.fillStyle = '#1d2b4a';
+  ctx.fillRect(0, GROUND_Y, W, H - GROUND_Y);
+  ctx.fillStyle = '#2ee6a8';
+  ctx.fillRect(0, GROUND_Y, W, 8);
+  // Ground dashes scrolling with distance.
+  ctx.fillStyle = '#33507e';
+  const off3 = s.distance % 160;
+  for (let x = -160; x < W; x += 160) ctx.fillRect(x - off3, GROUND_Y + 46, 90, 10);
+
+  // Obstacles: magenta blocks with a warning stripe.
+  for (const o of s.obstacles) {
+    ctx.fillStyle = '#ff4d6d';
+    ctx.fillRect(o.x, GROUND_Y - o.h, o.w, o.h);
+    ctx.fillStyle = '#ffd166';
+    ctx.fillRect(o.x, GROUND_Y - o.h, o.w, 14);
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.fillRect(o.x, GROUND_Y - 14, o.w, 14);
+  }
+
+  // Player: bright orange square with eyes, squash on landing.
+  const squash = s.onGround ? 1 : 0.94;
+  const px = PLAYER_X, py = s.y + PLAYER * (1 - squash);
+  ctx.fillStyle = '#ff9f1c';
+  ctx.beginPath();
+  ctx.roundRect(px, py, PLAYER, PLAYER * squash, 16);
+  ctx.fill();
+  ctx.fillStyle = '#191419';
+  const eyeY = py + 26;
+  ctx.beginPath(); ctx.arc(px + 24, eyeY, 8, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(px + 52, eyeY, 8, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath(); ctx.arc(px + 27, eyeY - 3, 3, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(px + 55, eyeY - 3, 3, 0, Math.PI * 2); ctx.fill();
+  // Little feet when running on the ground.
+  if (s.onGround) {
+    ctx.fillStyle = '#e07b00';
+    const f = (s.distance % 40) < 20 ? 0 : 14;
+    ctx.fillRect(px + 10 + f, GROUND_Y - 10, 18, 10);
+    ctx.fillRect(px + 48 - f, GROUND_Y - 10, 18, 10);
+  }
+
+  // HUD: huge score, distance, speed.
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 96px "JetBrains Mono", monospace';
+  ctx.fillText('SCORE ' + s.score, 64, 150);
+  ctx.font = 'bold 44px "JetBrains Mono", monospace';
+  ctx.fillStyle = '#9fe8ff';
+  ctx.fillText(Math.floor(s.distance / 10) + ' m', 66, 220);
+  ctx.fillStyle = '#ffd166';
+  ctx.fillText('SPEED ' + Math.round(s.speed) + ' px/s', 66, 282);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 44px "JetBrains Mono", monospace';
+  ctx.fillText('DODGE DASH', 1330, 150);
+  ctx.font = '28px "JetBrains Mono", monospace';
+  ctx.fillStyle = '#9fe8ff';
+  ctx.fillText('SPACE to jump', 1430, 220);
+
+  if (s.crashed) {
+    ctx.fillStyle = 'rgba(11,16,38,0.72)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#ff4d6d';
+    ctx.font = 'bold 120px "JetBrains Mono", monospace';
+    ctx.fillText('GAME OVER', 620, 520);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 56px "JetBrains Mono", monospace';
+    ctx.fillText('score ' + s.score + '  —  press R to run again', 560, 620);
+  }
+}
+
+// ---- Live loop (browser play) ----
+// The game auto-plays until you press a key / click: then it is yours.
+// In manual mode a crash ends the run (press R to restart).
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+let manual = false;
+let live = createRun();
+let lastWall = performance.now();
+let wantJump = false;
+
+function frame(now) {
+  const dt = Math.min(0.05, (now - lastWall) / 1000);
+  lastWall = now;
+  if (!live.crashed) {
+    if (wantJump && live.onGround) { live.vy = JUMP_V; live.onGround = false; live.jumps++; }
+    wantJump = false;
+    stepRun(live, dt, !manual);
+  }
+  draw(ctx, snapshot(live));
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+function jump() { manual = true; wantJump = true; }
+addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); jump(); }
+  if (e.code === 'KeyR') { live = createRun(); manual = false; lastWall = performance.now(); }
+});
+canvas.addEventListener('pointerdown', jump);
+
+// Expose for verification: node can load this file's script and call stateAt.
+if (typeof module !== 'undefined') module.exports = { stateAt, SEED };
+</script>
+</body>
+</html>
